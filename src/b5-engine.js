@@ -183,7 +183,7 @@ function getMemberSeniorityPosition(m, level) {
   if (m.initialSeniority && m.initialSeniority[lvl] !== undefined && m.initialSeniority[lvl] !== null) {
     return Number(m.initialSeniority[lvl]);
   }
-  if (m.b5Id && Number(m.b5Id) >= 1 && Number(m.b5Id) <= 17) {
+  if (m.b5Id && Number(m.b5Id) >= 1 && Number(m.b5Id) <= 15) {
     return Number(m.b5Id);
   }
   return null;
@@ -197,7 +197,7 @@ function isSeniorityBlocked(m, level) {
 
 function getMaxAllocatedPosition(level, membersList = [], auditList = []) {
   const lvl = Number(level);
-  let maxPos = 17;
+  let maxPos = 15;
   const mList = Array.isArray(membersList) ? membersList : [];
   const aList = Array.isArray(auditList) ? auditList : [];
   for (const m of mList) {
@@ -247,13 +247,18 @@ function allocateNextSeniorityPosition(m, level, dbObj = {}) {
 function createSessionContext(db, env = {}, smtpSender = null) {
   const adminContactEmail = env.B5_ADMIN_CONTACT_EMAIL || env.ADMIN_EMAIL || env.SMTP_USER || 'notifications@borntowin5.com';
   const smtpConfigured = !!(env.SMTP_PASS || smtpSender);
-  const authSecret = env.B5_AUTH_SECRET || crypto.createHash('sha256').update('B5-SOVEREIGN-AUTH-KEY:' + (env.D1_AUTH_SALT || 'CLOUDFLARE-D1')).digest('hex');
+  const authSecret = env.B5_AUTH_SECRET || crypto.randomBytes(32).toString('hex');
   const seniorityTestMode = String(env.B5_SENIORITY_TEST_MODE || '') === '1';
 
   function createAuthToken(payload) {
-    const data = { ...payload, iat: Date.now() };
+    const now = Date.now();
+    const ttlMs = payload.role === 'admin' ? 8 * 3600 * 1000 : 30 * 24 * 3600 * 1000;
+    const data = { ...payload, iat: now, exp: now + ttlMs };
     if (data.role === 'admin') {
       data.pwdSig = sha256(db.adminPassword || 'ADMIN').slice(0, 16);
+    } else if (data.memberId) {
+      const m = db.members.find(x => x.memberId === data.memberId);
+      data.tokenVersion = Number(m?.tokenVersion || m?.token_version || 1);
     }
     const b64 = Buffer.from(JSON.stringify(data), 'utf8').toString('base64url');
     const sig = crypto.createHmac('sha256', authSecret).update(b64).digest('base64url');
@@ -268,7 +273,17 @@ function createSessionContext(db, env = {}, smtpSender = null) {
     if (sig !== expected) return null;
     try {
       const data = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+      if (data.exp && typeof data.exp === 'number' && Date.now() > data.exp) return null;
       if (data.role === 'admin' && data.pwdSig !== sha256(db.adminPassword || 'ADMIN').slice(0, 16)) return null;
+      if (data.memberId) {
+        const m = db.members.find(x => x.memberId === data.memberId);
+        if (m) {
+          const currentVersion = Number(m.tokenVersion || m.token_version || 1);
+          if (currentVersion > 1 && (!data.tokenVersion || Number(data.tokenVersion) < currentVersion)) {
+            return null; // Invalidate older sessions
+          }
+        }
+      }
       return data;
     } catch (_) {
       return null;
@@ -1497,7 +1512,7 @@ function createSessionContext(db, env = {}, smtpSender = null) {
     db.passwordResetRequests = [];
     db.seniorityBlockAudit = [];
     db.messages = [{ to: 'ALL', message: 'Welcome to BORNTOWIN5 Emerald Sovereign Official Launch.', at: new Date().toISOString() }];
-    db.pins = [{ pin: 'PIN-START1', assignedTo: null, status: 'AVAILABLE', usedBy: null, createdAt: new Date().toISOString(), system: true }];
+    db.pins = [];
     db.emailNotificationLog = [];
     return db;
   }
@@ -1638,6 +1653,97 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     };
   }
 
+  const clientIp = String(headers['cf-connecting-ip'] || headers['x-real-ip'] || headers['x-forwarded-for'] || '127.0.0.1').split(',')[0].trim();
+  const rayId = String(headers['cf-ray'] || '').trim();
+  const userAgent = String(headers['user-agent'] || '').slice(0, 250);
+
+  // Host Header & Custom Domain Security Enforcement
+  const reqHost = String(headers.host || headers.Host || '').trim();
+  const allowedHost = String(env.B5_ALLOWED_HOST || '').trim();
+  if (allowedHost && reqHost && !reqHost.includes(allowedHost)) {
+    return {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+      body: { error: `Forbidden: Access via host '${reqHost}' is not permitted.` }
+    };
+  }
+
+  // Security Audit & Alert Logging Helpers
+  async function logAudit(statusCode, eventType, accountId = null, details = null) {
+    try {
+      const auditId = `SEC-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const now = new Date().toISOString();
+      let det = details ? (typeof details === 'string' ? details : JSON.stringify(details)) : null;
+      if (det && det.length > 1000) det = det.slice(0, 1000);
+      await d1.prepare(`
+        INSERT INTO security_audit_logs (id, timestamp, ray_id, source_ip, user_agent, http_method, request_path, status_code, account_id, worker_version, event_type, details_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(auditId, now, rayId, clientIp, userAgent, method, pathname, statusCode, accountId, String(env.WORKER_VERSION_ID || 'prod').slice(0, 50), eventType, det).run();
+    } catch (_) {}
+  }
+
+  async function logAlert(alertType, description, severity = 'HIGH', accountId = null, metadata = null) {
+    try {
+      const alertId = `ALT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const now = new Date().toISOString();
+      let meta = metadata ? JSON.stringify(metadata) : null;
+      if (meta && meta.length > 1000) meta = meta.slice(0, 1000);
+      await d1.prepare(`
+        INSERT INTO security_alerts (id, timestamp, alert_type, severity, source_ip, account_id, description, metadata_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(alertId, now, alertType, severity, clientIp, accountId, description, meta).run();
+    } catch (_) {}
+  }
+
+  // Database-Backed Rate Limiting Helpers
+  async function checkRateLimit(key, maxAttempts = 5, windowSec = 300, lockoutSec = 900) {
+    const now = Date.now();
+    try {
+      const row = await d1.prepare(`SELECT attempts, first_attempt_at, last_attempt_at, blocked_until FROM rate_limits WHERE key = ?`).bind(key).first();
+      if (row) {
+        if (row.blocked_until && Number(row.blocked_until) > now) {
+          const waitSec = Math.ceil((Number(row.blocked_until) - now) / 1000);
+          return { allowed: false, waitSec };
+        }
+        if (now - Number(row.first_attempt_at) > windowSec * 1000) {
+          await d1.prepare(`DELETE FROM rate_limits WHERE key = ?`).bind(key).run();
+          return { allowed: true };
+        }
+        if (Number(row.attempts) >= maxAttempts) {
+          const blockedUntil = now + lockoutSec * 1000;
+          await d1.prepare(`UPDATE rate_limits SET blocked_until = ? WHERE key = ?`).bind(blockedUntil, key).run();
+          await logAlert('RATE_LIMIT_TRIGGERED', `Rate limit reached for '${key}'. Locked for ${Math.round(lockoutSec/60)} minutes.`, 'HIGH');
+          return { allowed: false, waitSec: lockoutSec };
+        }
+      }
+    } catch (_) {}
+    return { allowed: true };
+  }
+
+  async function recordRateLimitFailure(key, maxAttempts = 5, windowSec = 300, lockoutSec = 900) {
+    const now = Date.now();
+    try {
+      const row = await d1.prepare(`SELECT attempts, first_attempt_at, last_attempt_at, blocked_until FROM rate_limits WHERE key = ?`).bind(key).first();
+      if (!row) {
+        await d1.prepare(`INSERT INTO rate_limits (key, attempts, first_attempt_at, last_attempt_at, blocked_until) VALUES (?, 1, ?, ?, 0)`).bind(key, now, now).run();
+      } else {
+        const attempts = Number(row.attempts) + 1;
+        let blockedUntil = Number(row.blocked_until || 0);
+        if (attempts >= maxAttempts) {
+          blockedUntil = now + lockoutSec * 1000;
+          await logAlert('RATE_LIMIT_TRIGGERED', `Brute-force limit reached for '${key}'. Locked for ${Math.round(lockoutSec/60)} minutes.`, 'HIGH');
+        }
+        await d1.prepare(`UPDATE rate_limits SET attempts = ?, last_attempt_at = ?, blocked_until = ? WHERE key = ?`).bind(attempts, now, blockedUntil, key).run();
+      }
+    } catch (_) {}
+  }
+
+  async function clearRateLimit(key) {
+    try {
+      await d1.prepare(`DELETE FROM rate_limits WHERE key = ?`).bind(key).run();
+    } catch (_) {}
+  }
+
   const configuredAdminPwd = env.B5_ADMIN_PASSWORD || (String(env.B5_LOCAL_TEST_ONLY || '') === '1' ? 'ADMIN' : null);
   const state = await loadStateFromD1(d1, configuredAdminPwd);
   const prevMap = buildSnapshotMap(state);
@@ -1673,6 +1779,8 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   if (pathname.startsWith('/api/admin/') || pathname.startsWith('/api/leveltrack/admin/')) {
     if (!publicAdminRoutes.has(pathname)) {
       if (!auth.isAdmin) {
+        await logAlert('UNAUTHORIZED_ADMIN_ACCESS', `Unauthorized access attempt to ${pathname} from IP ${clientIp}`, 'HIGH', auth.memberId || null);
+        await logAudit(auth.memberId ? 403 : 401, 'ADMIN_RBAC_BLOCKED', auth.memberId || null);
         if (auth.memberId) {
           return json(403, { error: 'Forbidden: Admin role required. Member accounts cannot access administrative APIs.' });
         }
@@ -1710,17 +1818,13 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     state.adminPassword = newPassword;
     state.adminBootstrapCompleted = true;
     const now = new Date().toISOString();
-    if (!state.pins.some(x => x.status === 'AVAILABLE')) {
-      state.pins.push({ pin: 'PIN-START1', assignedTo: null, status: 'AVAILABLE', usedBy: null, createdAt: now, system: true });
-    }
     const adminToken = ctx.createAuthToken({ role: 'admin' });
     await saveChanges();
     return json(200, {
       ok: true,
       bootstrapCompleted: true,
       role: 'admin',
-      adminToken,
-      rootPin: 'PIN-START1'
+      adminToken
     }, {
       'Set-Cookie': `b5_admin_token=${encodeURIComponent(adminToken)}; Path=/; HttpOnly; SameSite=Lax`
     });
@@ -1792,12 +1896,24 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   // 3. Admin Auth & Portal APIs
   if (method === 'POST' && pathname === '/api/admin/login') {
+    const rateKey = `ADMIN_LOGIN:${clientIp}`;
+    const rateCheck = await checkRateLimit(rateKey, 5, 300, 900);
+    if (!rateCheck.allowed) {
+      await logAlert('ADMIN_BRUTE_FORCE_LOCKOUT', `IP ${clientIp} temporarily locked out for repeated admin login failures.`, 'CRITICAL');
+      await logAudit(429, 'ADMIN_LOGIN_RATE_LIMITED');
+      return json(429, { error: `Too many failed admin login attempts. System locked for security. Please try again after ${rateCheck.waitSec} seconds.` });
+    }
     if (!state.adminPassword) {
       return json(403, { error: 'First-admin bootstrap is required before logging in. Complete setup via First-Time Admin Bootstrap.', bootstrapRequired: true });
     }
     if (String(body.password || '') !== state.adminPassword) {
+      await recordRateLimitFailure(rateKey, 5, 300, 900);
+      await logAlert('ADMIN_AUTH_FAILED', `Failed admin login attempt from IP ${clientIp}`, 'HIGH');
+      await logAudit(401, 'ADMIN_LOGIN_FAILED');
       return json(401, { error: 'Incorrect password' });
     }
+    await clearRateLimit(rateKey);
+    await logAudit(200, 'ADMIN_LOGIN_SUCCESS');
     const adminToken = ctx.createAuthToken({ role: 'admin' });
     ctx.notifyAdminEmail(
       'BORNTOWIN5 - Admin Login Security Alert',
@@ -2030,7 +2146,7 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   const referralInfoParams = method === 'GET' && matchRoute('/api/member/referral-info/:id', pathname);
   if (referralInfoParams) {
     const id = String(referralInfoParams.id || '').trim().toUpperCase();
-    if (!id || id === 'FIRST MEMBER') return json(200, { valid: id === 'FIRST MEMBER', member: null });
+    if (!id || id === 'FIRST MEMBER') return json(400, { valid: false, error: 'Valid Referral Code is required' });
     const m = state.members.find(x => String(x.memberId || '').toUpperCase() === id || String(x.referralId || '').toUpperCase() === id || referralCode(x.memberId) === id);
     if (!m || m.status === 'Rejected') return json(404, { valid: false, error: 'Referral ID not found' });
     return json(200, {
@@ -2051,8 +2167,15 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     if (!rawLogin) return json(400, { error: 'Mobile number or Member ID is required' });
     if (!supplied) return json(400, { error: 'Password is required' });
 
-    const normId = rawLogin.toUpperCase();
+    const rateKey = `LOGIN:${clientIp}`;
+    const rateCheck = await checkRateLimit(rateKey, 5, 300, 900);
+    if (!rateCheck.allowed) {
+      await logAlert('BRUTE_FORCE_LOCKOUT', `IP ${clientIp} temporarily locked out for repeated member login failures.`, 'HIGH', rawLogin);
+      await logAudit(429, 'MEMBER_LOGIN_RATE_LIMITED', rawLogin);
+      return json(429, { error: `Too many failed login attempts. Temporarily locked for security. Please try again after ${rateCheck.waitSec} seconds.` });
+    }
 
+    const normId = rawLogin.toUpperCase();
 
     // 1. Gather all candidate members matching mobile or member ID / aliases
     const matchingMembers = state.members.filter(x => {
@@ -2068,6 +2191,8 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     });
 
     if (matchingMembers.length === 0) {
+      await recordRateLimitFailure(rateKey, 5, 300, 900);
+      await logAudit(404, 'MEMBER_LOGIN_NOT_FOUND', rawLogin);
       return json(404, { error: 'Member not found. Please register first.' });
     }
 
@@ -2082,9 +2207,13 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     }
 
     if (!m) {
+      await recordRateLimitFailure(rateKey, 5, 300, 900);
+      await logAudit(401, 'MEMBER_LOGIN_FAILED', rawLogin);
       return json(401, { error: 'Incorrect password' });
     }
 
+    await clearRateLimit(rateKey);
+    await logAudit(200, 'MEMBER_LOGIN_SUCCESS', m.memberId);
     const memberToken = ctx.createAuthToken({ role: 'member', memberId: m.memberId });
     ctx.notifyMemberEmail(
       m,
@@ -2106,9 +2235,25 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   if (method === 'POST' && pathname === '/api/member/forgot-password') {
     const rawLogin = String(body.mobile || body.memberId || '').trim();
-    const m = state.members.find(
-      x => x.mobile === rawLogin || String(x.memberId || '').toUpperCase() === rawLogin.toUpperCase()
-    );
+    const explicitMemberId = String(body.memberId || '').trim().toUpperCase();
+    const explicitMobile = String(body.mobile || '').trim();
+
+    let m = null;
+    if (explicitMemberId && explicitMobile) {
+      m = state.members.find(x => String(x.memberId || '').toUpperCase() === explicitMemberId && x.mobile === explicitMobile);
+    } else if (explicitMemberId) {
+      m = state.members.find(x => String(x.memberId || '').toUpperCase() === explicitMemberId);
+    } else if (explicitMobile) {
+      const matches = state.members.filter(x => x.mobile === explicitMobile);
+      if (matches.length > 1) {
+        return json(400, { error: 'Multiple accounts share this mobile number. Please also provide your Member ID.' });
+      }
+      m = matches[0] || null;
+    } else {
+      m = state.members.find(
+        x => x.mobile === rawLogin || String(x.memberId || '').toUpperCase() === rawLogin.toUpperCase()
+      );
+    }
     if (!m) return json(404, { error: 'Mobile number or Member ID not found' });
     if (!m.email) return json(400, { error: 'No email address is registered for this account. Please contact Admin.' });
 
@@ -2139,17 +2284,30 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const memberPwdParams = method === 'POST' && matchRoute('/api/member/password/:id', pathname);
   if (memberPwdParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      await logAudit(401, 'MEMBER_PASSWORD_AUTH_REQUIRED');
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== memberPwdParams.id) {
+      await logAlert('UNAUTHORIZED_PASSWORD_CHANGE_ATTEMPT', `Member ${auth.memberId} tried to change password of ${memberPwdParams.id}`, 'CRITICAL', auth.memberId);
+      await logAudit(403, 'BOLA_PASSWORD_CHANGE_BLOCKED', auth.memberId);
+      return json(403, { error: 'Forbidden: You may only change your own password.' });
+    }
     const m = state.members.find(x => x.memberId === memberPwdParams.id);
     if (!m) return json(404, { error: 'Member not found' });
     if (!m.passwordHash || !verifyPassword(body.oldPassword, m.passwordHash)) {
+      await logAudit(401, 'MEMBER_PASSWORD_OLD_INCORRECT', m.memberId);
       return json(401, { error: 'Current password is incorrect' });
     }
     const np = String(body.newPassword || '');
     if (np.length < 6) return json(400, { error: 'New password must be at least 6 characters' });
     m.passwordHash = hashPassword(np);
     m.mustChangePassword = false;
+    m.tokenVersion = Number(m.tokenVersion || m.token_version || 1) + 1;
+    await d1.prepare(`UPDATE members SET token_version = token_version + 1, must_change_password = 0, password_hash = ? WHERE member_id = ?`).bind(m.passwordHash, m.memberId).run();
     await saveChanges();
-    return json(200, { ok: true });
+    await logAudit(200, 'MEMBER_PASSWORD_CHANGED', m.memberId);
+    return json(200, { ok: true, message: 'Password changed successfully.' });
   }
 
   if (method === 'POST' && pathname === '/api/member/setup-password') {
@@ -2204,10 +2362,20 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   }
 
   if (method === 'POST' && pathname === '/api/member/check-pin') {
+    const rateKey = `PIN_CHECK:${clientIp}`;
+    const rateCheck = await checkRateLimit(rateKey, 10, 300, 900);
+    if (!rateCheck.allowed) {
+      await logAlert('PIN_ENUMERATION_BLOCKED', `IP ${clientIp} temporarily locked out for repeated PIN validation failures.`, 'HIGH');
+      await logAudit(429, 'PIN_CHECK_RATE_LIMITED');
+      return json(429, { error: `Too many PIN verification requests. Please wait ${rateCheck.waitSec} seconds.` });
+    }
     const p = String(body.pin || '').toUpperCase().trim();
     if (!state.pins.some(x => x.pin === p && x.status === 'AVAILABLE')) {
+      await recordRateLimitFailure(rateKey, 10, 300, 900);
+      await logAudit(400, 'PIN_CHECK_FAILED', null, { pin: p });
       return json(400, { error: 'Invalid or unavailable Joining PIN' });
     }
+    await logAudit(200, 'PIN_CHECK_VALID', null, { pin: p });
     return json(200, { ok: true });
   }
 
@@ -2217,77 +2385,150 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     if (!name) return json(400, { error: 'Full name is required' });
     const mobile = String(b.mobile || '').trim();
     if (!/^\d{10}$/.test(mobile)) return json(400, { error: 'Mobile number must be 10 digits' });
-    if (state.members.some(m => m.mobile === mobile)) return json(409, { error: 'Mobile number already registered' });
     const suppliedPwd = String(b.password || '');
     if (suppliedPwd.length < 4) return json(400, { error: 'Password must be at least 4 characters' });
     const p = String(b.pin || '').toUpperCase().trim();
-    const pr = state.pins.find(x => x.pin === p && x.status === 'AVAILABLE');
-    if (!pr) return json(400, { error: 'Invalid or unavailable Joining PIN' });
+    if (!p) return json(400, { error: 'Joining PIN is required' });
+    const refInput = String(b.referral || '').trim().toUpperCase();
+    if (!refInput || refInput === 'FIRST MEMBER') return json(400, { error: 'Valid Referral Code is required' });
 
-    let parentId = 'FIRST MEMBER';
-    if (String(b.referral || 'FIRST MEMBER').toUpperCase().trim() !== 'FIRST MEMBER') {
-      const ref = String(b.referral || '').trim().toUpperCase();
-      const parent = state.members.find(x => {
-        const mid = String(x.memberId || '').toUpperCase();
-        if (mid === ref) return true;
-        if (String(x.b5Id || x.numericId || '') === ref) return true;
-        if (mid === ('B5-' + ref) || mid === ('B5-' + ref.padStart(3, '0'))) return true;
-        if (String(x.referralId || '').toUpperCase() === ref) return true;
-        if (referralCode(x.memberId) === ref) return true;
-        if (x.aliases && Array.isArray(x.aliases) && x.aliases.map(a => String(a).toUpperCase()).includes(ref)) return true;
-        return false;
-      });
-      if (!parent || parent.status === 'Rejected') return json(400, { error: 'Invalid Referral ID' });
-      parentId = parent.memberId;
+    const regLockKey = `REG:${mobile}`;
+    if (activeMutationLocks.has(regLockKey)) {
+      return json(409, { error: 'Registration is already in progress for this mobile number.' });
     }
+    const pinLockKey = `PIN:${p}`;
+    if (activeMutationLocks.has(pinLockKey)) {
+      return json(409, { error: 'Registration is already in progress with this PIN.' });
+    }
+    activeMutationLocks.add(regLockKey);
+    activeMutationLocks.add(pinLockKey);
+    try {
+      return await withAllocationLock(async () => {
+        const freshState = await loadStateFromD1(d1, configuredAdminPwd);
+        const freshMap = buildSnapshotMap(freshState);
+        const freshCtx = createSessionContext(freshState, env, smtpSender);
 
-    const memberId = makeMemberId(state.members);
-    const nowIso = nextMonotonicIso();
-    // Strictly sanitize user input so callers can never inject level, status, seniority, or payment fields
-    const m = {
-      memberId,
-      referralId: referralCode(memberId),
-      name,
-      place: String(b.place || '').trim(),
-      mobile,
-      email: String(b.email || b.rEmail || '').trim(),
-      referral: parentId,
-      level: 1,
-      levelMemberId: null,
-      status: 'Pending',
-      joinedAt: null,
-      registeredAt: nowIso,
-      upgradeDate: null,
-      levelReachedAt: {},
-      accountHolder: String(b.accountHolder || '').trim(),
-      bank: String(b.bank || '').trim(),
-      account: String(b.account || '').trim(),
-      ifsc: String(b.ifsc || '').trim(),
-      branch: String(b.branch || '').trim(),
-      upi: String(b.upi || '').trim(),
-      photo: String(b.photo || '').slice(0, 1200000),
-      profileLocked: false,
-      paymentAccessLocked: false,
-      paymentReviewStatus: '',
-      passwordHash: hashPassword(suppliedPwd),
-      mustChangePassword: false
-    };
-    state.members.push(m);
-    pr.status = 'USED';
-    pr.usedBy = m.memberId;
-    pr.usedAt = new Date().toISOString();
+        if (freshState.members.some(m => m.mobile === mobile)) {
+          return json(409, { error: 'Mobile number already registered' });
+        }
+        const pr = freshState.pins.find(x => x.pin === p && x.status === 'AVAILABLE');
+        if (!pr) {
+          return json(400, { error: 'Invalid or unavailable Joining PIN' });
+        }
 
-    ctx.notifyMemberEmail(
-      m,
-      'BORNTOWIN5 - Registration Successful',
-      `Hello ${m.name},\n\nYour BORNTOWIN5 registration was successful.\nMember ID: ${m.memberId}\nMobile: ${m.mobile}\n\nThank you for joining BORNTOWIN5.`,
-      { eventType: 'REGISTRATION_CONFIRMATION', eventKey: `REGISTER:${m.memberId}`, metadata: { memberId: m.memberId, mobile: m.mobile } }
-    );
-    const memberToken = ctx.createAuthToken({ role: 'member', memberId: m.memberId });
-    await saveChanges();
-    return json(200, { member: memberPublic(m), memberToken }, {
-      'Set-Cookie': `b5_member_token=${encodeURIComponent(memberToken)}; Path=/; HttpOnly; SameSite=Lax`
-    });
+        // Database-level multi-instance uniqueness check for mobile
+        const dbMobCheck = await d1.prepare(`SELECT count(*) as count FROM members WHERE mobile = ?`).bind(mobile).first();
+        if (dbMobCheck && Number(dbMobCheck.count) > 0) {
+          return json(409, { error: 'Mobile number already registered' });
+        }
+
+        const parent = freshState.members.find(x => {
+          if (x.deleted === true || x.invalid === true) return false;
+          const mid = String(x.memberId || '').toUpperCase();
+          if (mid === refInput) return true;
+          if (String(x.b5Id || x.numericId || '') === refInput) return true;
+          if (mid === ('B5-' + refInput) || mid === ('B5-' + refInput.padStart(3, '0'))) return true;
+          if (String(x.referralId || '').toUpperCase() === refInput) return true;
+          if (referralCode(x.memberId) === refInput) return true;
+          if (x.aliases && Array.isArray(x.aliases) && x.aliases.map(a => String(a).toUpperCase()).includes(refInput)) return true;
+          return false;
+        });
+        if (!parent || parent.status === 'Rejected') return json(400, { error: 'Invalid Referral Code' });
+        const parentId = parent.memberId;
+
+        const memberId = makeMemberId(freshState.members);
+        const nowIso = nextMonotonicIso();
+
+        // 1. Strict Database-Level UNIQUE Constraint on Mobile via registered_mobiles
+        let mobileRegistered = false;
+        try {
+          await d1.prepare(`INSERT INTO registered_mobiles (mobile, member_id, created_at) VALUES (?, ?, ?)`).bind(mobile, 'PENDING', nowIso).run();
+          mobileRegistered = true;
+        } catch (mobErr) {
+          if (String(mobErr.message).includes('UNIQUE constraint failed')) {
+            await logAlert('DUPLICATE_REGISTRATION_ATTEMPT', `Database-level unique constraint blocked duplicate mobile '${mobile}'.`, 'MEDIUM');
+            await logAudit(409, 'REGISTRATION_DUPLICATE_MOBILE', null, { mobile });
+            return json(409, { error: 'Mobile number is already registered in BORNTOWIN5. Each member must have a unique mobile number.' });
+          }
+          throw mobErr;
+        }
+
+        // 2. Database-level multi-instance atomic conditional PIN consumption
+        const pinUpdateRes = await d1.prepare(`
+          UPDATE pins
+          SET status = 'USED', used_by = ?, used_at = ?
+          WHERE pin = ? AND status = 'AVAILABLE'
+        `).bind(memberId, nowIso, p).run();
+
+        if (!pinUpdateRes || pinUpdateRes.meta?.changes !== 1) {
+          if (mobileRegistered) {
+            await d1.prepare(`DELETE FROM registered_mobiles WHERE mobile = ? AND member_id = 'PENDING'`).bind(mobile).run();
+          }
+          await logAudit(400, 'REGISTRATION_PIN_FAILED', null, { pin: p });
+          return json(400, { error: 'Joining PIN is invalid or was already used by another registration.' });
+        }
+
+        try {
+          await d1.prepare(`UPDATE registered_mobiles SET member_id = ? WHERE mobile = ?`).bind(memberId, mobile).run();
+          const m = {
+            memberId,
+            referralId: referralCode(memberId),
+            name,
+            place: String(b.place || '').trim(),
+            mobile,
+            email: String(b.email || b.rEmail || '').trim(),
+            referral: parentId,
+            level: 1,
+            levelMemberId: null,
+            status: 'Pending',
+            joinedAt: null,
+            registeredAt: nowIso,
+            upgradeDate: null,
+            levelReachedAt: {},
+            accountHolder: String(b.accountHolder || '').trim(),
+            bank: String(b.bank || '').trim(),
+            account: String(b.account || '').trim(),
+            ifsc: String(b.ifsc || '').trim(),
+            branch: String(b.branch || '').trim(),
+            upi: String(b.upi || '').trim(),
+            photo: String(b.photo || '').slice(0, 1200000),
+            profileLocked: false,
+            paymentAccessLocked: false,
+            paymentReviewStatus: '',
+            passwordHash: hashPassword(suppliedPwd),
+            mustChangePassword: false,
+            tokenVersion: 1
+          };
+          freshState.members.push(m);
+          pr.status = 'USED';
+          pr.usedBy = m.memberId;
+          pr.usedAt = nowIso;
+
+          freshCtx.notifyMemberEmail(
+            m,
+            'BORNTOWIN5 - Registration Successful',
+            `Hello ${m.name},\n\nYour BORNTOWIN5 registration was successful.\nMember ID: ${m.memberId}\nMobile: ${m.mobile}\n\nThank you for joining BORNTOWIN5.`,
+            { eventType: 'REGISTRATION_CONFIRMATION', eventKey: `REGISTER:${m.memberId}`, metadata: { memberId: m.memberId, mobile: m.mobile } }
+          );
+          const memberToken = freshCtx.createAuthToken({ role: 'member', memberId: m.memberId });
+          await commitStateToD1(d1, freshMap, freshState, []);
+          await freshCtx.flushEmailNotifications();
+          await logAudit(200, 'ACCOUNT_CREATED', m.memberId, { mobile: m.mobile, referral: m.referral });
+          await logAlert('ACCOUNT_CREATED', `New member registration successful: ${m.name} (${m.memberId})`, 'LOW', m.memberId);
+          return json(200, { member: memberPublic(m), memberToken }, {
+            'Set-Cookie': `b5_member_token=${encodeURIComponent(memberToken)}; Path=/; HttpOnly; SameSite=Lax`
+          });
+        } catch (regErr) {
+          // Revert PIN atomic lock and registered_mobiles if member registration commit failed
+          await d1.prepare(`UPDATE pins SET status = 'AVAILABLE', used_by = NULL, used_at = NULL WHERE pin = ? AND used_by = ?`).bind(p, memberId).run();
+          await d1.prepare(`DELETE FROM registered_mobiles WHERE mobile = ?`).bind(mobile).run();
+          throw regErr;
+        }
+      });
+    } finally {
+      activeMutationLocks.delete(regLockKey);
+      activeMutationLocks.delete(pinLockKey);
+    }
   }
 
   // Email address change: send a verification code to the new address, then save only after confirmation.
@@ -2345,7 +2586,10 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const getProfileParams = method === 'GET' && matchRoute('/api/member/profile/:id', pathname);
   if (getProfileParams) {
-    if (auth.memberId && !auth.isAdmin && auth.memberId !== getProfileParams.id) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== getProfileParams.id) {
       return json(403, { error: 'Forbidden: You may only access your own member profile.' });
     }
     const m = state.members.find(x => x.memberId === getProfileParams.id);
@@ -2355,7 +2599,10 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const postProfileParams = method === 'POST' && matchRoute('/api/member/profile/:id', pathname);
   if (postProfileParams) {
-    if (auth.memberId && !auth.isAdmin && auth.memberId !== postProfileParams.id) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== postProfileParams.id) {
       return json(403, { error: 'Forbidden: You may only update your own member profile.' });
     }
     const m = state.members.find(x => x.memberId === postProfileParams.id);
@@ -2381,7 +2628,10 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const memberDashParams = method === 'GET' && matchRoute('/api/member/dashboard/:id', pathname);
   if (memberDashParams) {
-    if (auth.memberId && !auth.isAdmin && auth.memberId !== memberDashParams.id) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== memberDashParams.id) {
       return json(403, { error: 'Forbidden: You may only view your own member dashboard.' });
     }
     const m = state.members.find(x => x.memberId === memberDashParams.id);
@@ -2409,6 +2659,12 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const memberLevelParams = method === 'GET' && matchRoute('/api/member/level/:id/:level', pathname);
   if (memberLevelParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== memberLevelParams.id) {
+      return json(403, { error: 'Forbidden: You may only access your own level details.' });
+    }
     const m = state.members.find(x => x.memberId === memberLevelParams.id);
     const l = Number(memberLevelParams.level);
     if (!m || l < 1 || l > 7) return json(404, { error: 'Not found' });
@@ -2417,6 +2673,12 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   }
 
   if (method === 'POST' && pathname === '/api/member/use-pin') {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== body.memberId) {
+      return json(403, { error: 'Forbidden: You may only use PINs assigned to your account.' });
+    }
     const p = state.pins.find(x => x.assignedTo === body.memberId && x.status === 'AVAILABLE');
     if (!p) return json(400, { error: 'No available PIN' });
     p.status = 'USED';
@@ -2427,11 +2689,31 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   }
 
   // 5. LevelTrack Admin APIs
+  if (method === 'GET' && pathname === '/api/admin/security/alerts') {
+    if (!auth || !auth.isAdmin) return json(401, { error: 'Admin authorization required' });
+    try {
+      const res = await d1.prepare(`SELECT * FROM security_alerts ORDER BY timestamp DESC LIMIT 50`).all();
+      return json(200, { ok: true, alerts: res.results || [] });
+    } catch (e) {
+      return json(500, { error: e.message });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/api/admin/security/audit-logs') {
+    if (!auth || !auth.isAdmin) return json(401, { error: 'Admin authorization required' });
+    try {
+      const res = await d1.prepare(`SELECT * FROM security_audit_logs ORDER BY timestamp DESC LIMIT 50`).all();
+      return json(200, { ok: true, logs: res.results || [] });
+    } catch (e) {
+      return json(500, { error: e.message });
+    }
+  }
+
   if (method === 'POST' && pathname === '/api/leveltrack/admin/seed-test-dataset-43') {
     if (!auth || !auth.isAdmin) {
       return json(401, { error: 'Admin authorization required' });
     }
-    if (String(env.NODE_ENV || '').toLowerCase() === 'production' && String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
+    if (String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
       return json(403, { error: 'FORBIDDEN: Test dataset routes are permanently disabled in production.' });
     }
     ctx.seedB5TestDataset43();
@@ -2448,6 +2730,9 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   if (method === 'POST' && pathname === '/api/leveltrack/admin/fresh-launch-reset') {
     if (!auth || !auth.isAdmin) {
       return json(401, { error: 'Admin authorization required' });
+    }
+    if (String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
+      return json(403, { error: 'FORBIDDEN: Fresh launch reset is permanently disabled in production.' });
     }
     ctx.seedLaunchAccounts({ passwords: body.passwords });
     if (state.paymentSettings) {
@@ -2518,7 +2803,7 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     if (!auth || !auth.isAdmin) {
       return json(401, { error: 'Admin authorization required' });
     }
-    if (String(env.NODE_ENV || '').toLowerCase() === 'production' && String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
+    if (String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
       return json(403, { error: 'FORBIDDEN: Test dataset routes are permanently disabled in production.' });
     }
     ctx.cleanupB5TestDataset43();
@@ -2531,9 +2816,7 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   }
 
   if (method === 'POST' && pathname === '/api/leveltrack/admin/staging-reset') {
-    const isLocalTest = String(env.B5_LOCAL_TEST_ONLY || '') === '1';
-    const isProdEnv = String(env.NODE_ENV || '').toLowerCase() === 'production';
-    if (!isLocalTest || isProdEnv) {
+    if (String(env.B5_LOCAL_TEST_ONLY || '') !== '1') {
       return json(403, { error: 'FORBIDDEN: Staging test-data reset is strictly disabled in production or on primary D1 instances.' });
     }
     await resetD1ToFreshSchema(d1, configuredAdminPwd);
@@ -3690,7 +3973,10 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
   // 6. LevelTrack Member APIs
   const ltMemberDashParams = method === 'GET' && matchRoute('/api/leveltrack/member/dashboard/:id', pathname);
   if (ltMemberDashParams) {
-    if (auth.memberId && !auth.isAdmin && auth.memberId !== ltMemberDashParams.id) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== ltMemberDashParams.id) {
       return json(403, { error: 'Forbidden: You may only view your own LevelTrack dashboard and payment details.' });
     }
     const d = ctx.ltDashboard(ltMemberDashParams.id);
@@ -3826,6 +4112,9 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const payUpgradeParams = method === 'POST' && matchRoute('/api/leveltrack/member/upgrade/:id/pay', pathname);
   if (payUpgradeParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
     const payLockKey = `PAY_SUBMIT:${payUpgradeParams.id}`;
     if (activeMutationLocks.has(payLockKey)) {
       return json(409, { error: 'Payment proof submission is already in progress.' });
@@ -3834,6 +4123,7 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
     try {
       const u = state.leveltrackUpgrades.find(x => x.id === payUpgradeParams.id);
       if (!u) return json(404, { error: 'Upgrade not found' });
+      if (!auth.isAdmin && auth.memberId !== u.memberId) return json(403, { error: 'Not your upgrade' });
       if (u.memberId !== body.memberId) return json(403, { error: 'Not your upgrade' });
       const p = ctx.latestPaymentForUpgrade(u.id);
       if (!p) return json(404, { error: 'Payment instructions not found' });
@@ -3905,8 +4195,12 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const incomingAcceptParams = method === 'POST' && matchRoute('/api/leveltrack/member/incoming/:id/accept', pathname);
   if (incomingAcceptParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
     const p = state.leveltrackPayments.find(x => x.id === incomingAcceptParams.id);
     if (!p) return json(404, { error: 'Payment not found' });
+    if (!auth.isAdmin && auth.memberId !== p.receiverMemberId) return json(403, { error: 'Not your payment' });
     if (p.receiverMemberId !== body.memberId) return json(403, { error: 'Not your payment' });
     if (body.requestId && p.requestId && String(body.requestId) !== String(p.requestId)) {
       return json(409, { error: 'Request ID mismatch for selected payment' });
@@ -3940,8 +4234,12 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const incomingRejectParams = method === 'POST' && matchRoute('/api/leveltrack/member/incoming/:id/reject', pathname);
   if (incomingRejectParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
     const p = state.leveltrackPayments.find(x => x.id === incomingRejectParams.id);
     if (!p) return json(404, { error: 'Payment not found' });
+    if (!auth.isAdmin && auth.memberId !== p.receiverMemberId) return json(403, { error: 'Not your payment' });
     if (p.receiverMemberId !== body.memberId) return json(403, { error: 'Not your payment' });
     if (body.requestId && p.requestId && String(body.requestId) !== String(p.requestId)) {
       return json(409, { error: 'Request ID mismatch for selected payment' });
@@ -3981,6 +4279,12 @@ async function handleApiRequest({ method, pathname, query = {}, headers = {}, bo
 
   const ltMsgParams = method === 'GET' && (matchRoute('/api/leveltrack/member/messages/:id', pathname) || matchRoute('/api/member/messages/:id', pathname));
   if (ltMsgParams) {
+    if (!auth || (!auth.memberId && !auth.isAdmin)) {
+      return json(401, { error: 'Authentication required' });
+    }
+    if (!auth.isAdmin && auth.memberId !== ltMsgParams.id) {
+      return json(403, { error: 'Forbidden: You may only view your own messages.' });
+    }
     const msgs = [
       ...state.messages.filter(x => x.to === ltMsgParams.id || x.to === 'ALL').map(x => ({ message: x.message, at: x.at })),
       ...state.leveltrackMessages.filter(x => x.to === ltMsgParams.id).map(x => ({ message: x.message, at: x.at }))

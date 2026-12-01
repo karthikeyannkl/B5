@@ -1,36 +1,35 @@
-# BORNTOWIN5 (B5) — Emerald Sovereign Enterprise Portal (Deployment-Ready Package)
+# BORNTOWIN5 (B5) — Registration Correction Package Only
 
-Complete, production-safe source package for **BORNTOWIN5** featuring sequential Level Tracking (`L1 → L7`), immediate seniority slot reservation, persistent receiver & admin payment proof ledgers, independent Admin `A/B/C` account rotation (`L4–L7`), AIC Cloud SMTP email notification engine, and strict User/Admin portal separation with server-side RBAC.
+**Package Scope:** Remove `FIRST MEMBER` default & enforce mandatory valid Referral Code and Joining PIN on registration.  
+**Verified Against Live Worker Version:** `2ae30700-e88d-4a5c-adc9-0ddb1032294c`  
 
-## Quick Start & Commands
+## Included Files & Destination Paths
 
-```bash
-# 1. Install dependencies
-npm install
+Extract this ZIP into your BORNTOWIN5 project root folder, preserving the exact relative paths:
 
-# 2. Run the 28-scenario automated QA & security test suite (isolated local DB)
-npm test
+| File in ZIP | Destination Path in Project | Purpose |
+|---|---|---|
+| `public/index.html` | `<project-root>/public/index.html` | Main registration page — empty Referral ID field with `Enter Referral Code` placeholder, mandatory Referral Code & PIN validation, no `FIRST MEMBER` default |
+| `public/member.html` | `<project-root>/public/member.html` | Member portal registration page — identical empty Referral ID field and strict validation |
+| `src/b5-engine.js` | `<project-root>/src/b5-engine.js` | Backend Cloudflare Worker engine — rejects empty or `FIRST MEMBER` referral codes on `/api/member/referral-info/:id` and `/api/member/register`; requires valid existing Referral Code + valid available Joining PIN |
 
-# 3. Reset & seed isolated local staging data (tests/local-review-db.json)
-npm run test:reset
+## Excluded Root Mirror Files (Not Required for Deployment)
 
-# 4. Start production/staging server
-npm start
-```
+Per `wrangler.toml` (`main = "src/worker.js"` and `[assets] directory = "./public"`), Cloudflare Workers deploys **only** from `./public` and `./src`:
+- `index.html` (root mirror) — **Excluded** (unused by Cloudflare Workers Assets)
+- `member.html` (root mirror) — **Excluded** (unused by Cloudflare Workers Assets)
+- `b5-engine.js` (root mirror) — **Excluded** (`src/worker.js` imports `./b5-engine.js` from `./src/` only)
 
-## Included Files in This Package
-- `server.js` — Express + Supabase + AIC Cloud SMTP backend with RBAC, atomic slot reservation, durable proof storage, and 10-workflow email notification engine.
-- `login.html` — Dedicated User Portal entry page (no Admin Login button or Admin links).
-- `member.html` — Member Sovereign Portal (Dashboard, Profile & Bank Lock, Referral Link, Downline Tree, PIN Wallet, Level Tracking).
-- `leveltrack-member.html` — Member Level Upgrade & Persistent Receiver Confirmation Portal.
-- `admin.html` — Dedicated Admin Command Center (Registration Review, Member Directory, Broadcast/Direct Messages, PIN Management, Password Reset, Level Tracking).
-- `leveltrack-admin.html` — Level Tracking Admin Command Center (Upgrade Approvals, Auto-Seniority Receiver Assignment, Payment Account Management, Separated Current & Completed Seniority Queues, Payment Schedule Reports, Persistent Payment Proof Ledger, and Email Notification Audit Logs).
-- `mobile-preview.html` — Multi-viewport (`360px`, `390px`, `430px`) mobile verification workbench.
-- `b5-design-system.css` — Emerald Sovereign enterprise design system (`#042619`, `#F6F4EE`, `#C85A17`, `#C59B38`) with responsive stacked mobile card tables.
-- `b5-logo.png`, `b5-logo.jpg`, `b5-intro.mp4` — Brand assets.
-- `.env.example` — Environment variable template for Supabase and AIC Cloud SMTP (zero live secrets).
-- `SUPABASE_SETUP.sql`, `SETUP.txt`, `UPLOAD_INSTRUCTIONS.txt`, `DEPLOYMENT_AND_OPERATIONS_GUIDE.md` — Database compatibility & deployment guides.
-- `package.json`, `package-lock.json`, `Dockerfile` — Runtime & container build manifests.
-- `tests/phase4-qa-suite.js`, `tests/reset-staging-data.js` — 28-scenario automated QA suite & production-protected staging reset script.
+## Safe Replacement & Deployment Instructions
 
-> **Important Production Note**: Database files (`db.json` / `data/db.json`) and live `.env` secrets are intentionally excluded from this package so deploying this ZIP never overwrites your live Supabase `public.app_state` records or local cache. See `DEPLOYMENT_AND_OPERATIONS_GUIDE.md` for full deployment and rollback steps.
+1. Back up your existing `public/index.html`, `public/member.html`, and `src/b5-engine.js`.
+2. Copy the 3 files from this ZIP into the exact destination paths listed above (do **not** modify `wrangler.toml`, D1 database, or secrets).
+3. Verify syntax locally:
+   ```bash
+   node -c src/b5-engine.js
+   ```
+4. Deploy to Cloudflare Workers (static assets + Worker script only — no D1 migration or reset):
+   ```bash
+   npx wrangler deploy
+   ```
+5. Confirm on the live registration page that the Referral ID field opens empty with `Enter Referral Code` placeholder and rejects blank or `FIRST MEMBER` submissions.
